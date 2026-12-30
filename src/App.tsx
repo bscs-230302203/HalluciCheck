@@ -574,7 +574,7 @@ export default function App() {
                 Extract factual claims
               </h3>
               <p className="mt-1.5 text-sm leading-relaxed text-[#525B6C]">
-                Gemini isolates up to 8 verifiable statements with exact quotes and search queries while skipping opinions and filler.
+                Groq isolates up to 8 verifiable statements with exact quotes and search queries while skipping opinions and filler.
               </p>
             </div>
             <div>
