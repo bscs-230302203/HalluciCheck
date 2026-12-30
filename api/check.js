@@ -1,4 +1,3 @@
-import type { IncomingMessage, ServerResponse } from 'node:http';
 import { GoogleGenAI } from '@google/genai';
 
 const MAX_INPUT_CHARS = 5000;
@@ -8,71 +7,26 @@ const TAVILY_MAX_RESULTS = 5;
 const TAVILY_ENDPOINT = 'https://api.tavily.com/search';
 const GEMINI_MODEL = 'gemini-3.5-flash-lite';
 
-type Verdict = 'supported' | 'contradicted' | 'unclear';
-
-interface RawExtractedClaim {
-  exact_quote?: unknown;
-  claim?: unknown;
-  search_query?: unknown;
-}
-
-interface ExtractedClaim {
-  id: string;
-  exactQuote: string;
-  claimText: string;
-  searchQuery: string;
-}
-
-interface TavilyResult {
-  title: string;
-  url: string;
-  content: string;
-}
-
-interface SourceItem extends TavilyResult {
-  cited: boolean;
-}
-
-interface VerifiedClaim extends ExtractedClaim {
-  verdict: Verdict;
-  explanation: string;
-  correction: string;
-  sources: SourceItem[];
-}
-
-interface RawJudgment {
-  verdict?: unknown;
-  explanation?: unknown;
-  correction?: unknown;
-  supporting_urls?: unknown;
-}
-
-type ApiRequest = IncomingMessage & {
-  body?: unknown;
-};
-
 class HttpRequestError extends Error {
-  status: number;
-
-  constructor(status: number, message: string) {
+  constructor(status, message) {
     super(message);
     this.status = status;
   }
 }
 
-function getGeminiClient(apiKey: string): GoogleGenAI {
+function getGeminiClient(apiKey) {
   return new GoogleGenAI({
     apiKey,
     httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
   });
 }
 
-function sanitizeDelimiterContent(input: string, tagName: string): string {
+function sanitizeDelimiterContent(input, tagName) {
   const closePattern = new RegExp(`</?\\s*${tagName}\\s*>`, 'gi');
   return input.replace(closePattern, (match) => match.replace('<', '&lt;').replace('>', '&gt;'));
 }
 
-function isSafeHttpUrl(candidate: string): boolean {
+function isSafeHttpUrl(candidate) {
   try {
     const parsed = new URL(candidate);
     return parsed.protocol === 'https:' || parsed.protocol === 'http:';
@@ -81,7 +35,7 @@ function isSafeHttpUrl(candidate: string): boolean {
   }
 }
 
-function normalizeUrlForComparison(candidate: string): string {
+function normalizeUrlForComparison(candidate) {
   try {
     const parsed = new URL(candidate.trim());
     parsed.hash = '';
@@ -91,19 +45,19 @@ function normalizeUrlForComparison(candidate: string): string {
   }
 }
 
-function truncateText(text: string, maxLen: number): string {
+function truncateText(text, maxLen) {
   const cleaned = text.replace(/\s+/g, ' ').trim();
   if (cleaned.length <= maxLen) return cleaned;
   return `${cleaned.slice(0, maxLen - 1).trimEnd()}…`;
 }
 
-function isAbortError(err: unknown): boolean {
+function isAbortError(err) {
   if (!err || typeof err !== 'object') return false;
   const name = 'name' in err ? String(err.name) : '';
   return name === 'AbortError';
 }
 
-function getHttpStatus(err: unknown): number | undefined {
+function getHttpStatus(err) {
   if (!err || typeof err !== 'object') return undefined;
   if ('status' in err && typeof err.status === 'number') return err.status;
   if ('statusCode' in err && typeof err.statusCode === 'number') return err.statusCode;
@@ -111,24 +65,45 @@ function getHttpStatus(err: unknown): number | undefined {
   return undefined;
 }
 
-function formatGeminiError(err: unknown): string {
-  const status = getHttpStatus(err);
-  const rawMessage = err instanceof Error ? err.message : String(err);
-
-  if (status === 401 || status === 403 || /PERMISSION_DENIED|API_KEY_INVALID|invalid api key/i.test(rawMessage)) {
-    return 'Gemini rejected the API key. Please check GEMINI_API_KEY in your environment variables or Secrets.';
-  }
-  if (status === 429 || /RESOURCE_EXHAUSTED|quota|rate limit/i.test(rawMessage)) {
-    return 'Gemini rate limit or quota reached. Please wait a moment and try again.';
-  }
-  if (status === 404 || /NOT_FOUND/i.test(rawMessage)) {
-    return `Gemini model "${GEMINI_MODEL}" was not found. Please check model availability for your API key.`;
-  }
-  return 'Could not complete the Gemini request. Please try again in a moment.';
+function redactSecrets(text) {
+  return String(text)
+    .replace(/AIza[0-9A-Za-z_-]{10,}/g, '[redacted]')
+    .replace(/AQ\.[0-9A-Za-z._-]{10,}/g, '[redacted]')
+    .replace(/tvly-[0-9A-Za-z_-]{10,}/g, '[redacted]')
+    .replace(/Bearer\s+[0-9A-Za-z._-]+/gi, 'Bearer [redacted]');
 }
 
-async function withRetry<T>(fn: () => Promise<T>, signal: AbortSignal, maxAttempts = 3): Promise<T> {
-  let lastError: unknown;
+function summarizeUpstreamError(rawMessage) {
+  const cleaned = redactSecrets(rawMessage).replace(/\s+/g, ' ').trim();
+  if (!cleaned) return '';
+  return cleaned.length > 180 ? `${cleaned.slice(0, 179)}…` : cleaned;
+}
+
+function formatGeminiError(err) {
+  const status = getHttpStatus(err);
+  const rawMessage = err instanceof Error ? err.message : String(err);
+  const detail = summarizeUpstreamError(rawMessage);
+  const statusLabel = status ? `HTTP ${status}` : 'Error';
+
+  console.error('[HalluciCheck Gemini error]', statusLabel, detail);
+
+  if (status === 401 || status === 403 || /PERMISSION_DENIED|API_KEY_INVALID|invalid api key|ACCESS_TOKEN_TYPE_UNSUPPORTED/i.test(rawMessage)) {
+    const suffix = detail ? ` (${statusLabel}: ${detail})` : ` (${statusLabel})`;
+    return `Gemini rejected the API key${suffix}. Check that GEMINI_API_KEY is valid for the Gemini API in Google AI Studio, has no HTTP-referrer restriction, and that you redeployed after updating it.`;
+  }
+  if (status === 429 || /RESOURCE_EXHAUSTED|quota|rate limit/i.test(rawMessage)) {
+    return `Gemini rate limit or quota reached (${statusLabel}). Please wait a moment and try again.`;
+  }
+  if (status === 404 || /NOT_FOUND/i.test(rawMessage)) {
+    return `Gemini model "${GEMINI_MODEL}" was not found (${statusLabel}). Please check model availability for your API key.`;
+  }
+  return detail
+    ? `Could not complete the Gemini request (${statusLabel}: ${detail}).`
+    : 'Could not complete the Gemini request. Please try again in a moment.';
+}
+
+async function withRetry(fn, signal, maxAttempts = 3) {
+  let lastError;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     if (signal.aborted) {
       const abortErr = new Error('Request cancelled');
@@ -146,7 +121,7 @@ async function withRetry<T>(fn: () => Promise<T>, signal: AbortSignal, maxAttemp
         throw err;
       }
       const delayMs = 400 * Math.pow(2, attempt - 1);
-      await new Promise<void>((resolve, reject) => {
+      await new Promise((resolve, reject) => {
         const timer = setTimeout(resolve, delayMs);
         signal.addEventListener(
           'abort',
@@ -164,27 +139,27 @@ async function withRetry<T>(fn: () => Promise<T>, signal: AbortSignal, maxAttemp
   throw lastError;
 }
 
-function parseJsonSafely<T>(raw: string): T | null {
+function parseJsonSafely(raw) {
   try {
-    return JSON.parse(raw) as T;
+    return JSON.parse(raw);
   } catch {
     return null;
   }
 }
 
-function sendJson(res: ServerResponse, status: number, payload: Record<string, unknown>): void {
+function sendJson(res, status, payload) {
   if (res.writableEnded || res.destroyed) return;
   res.statusCode = status;
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
   res.end(JSON.stringify(payload));
 }
 
-function writeEvent(res: ServerResponse, payload: Record<string, unknown>): void {
+function writeEvent(res, payload) {
   if (res.writableEnded || res.destroyed) return;
   res.write(`${JSON.stringify(payload)}\n`);
 }
 
-async function readJsonBody(req: ApiRequest): Promise<unknown> {
+async function readJsonBody(req) {
   if (req.body !== undefined) {
     if (typeof req.body === 'string') {
       if (Buffer.byteLength(req.body, 'utf8') > MAX_BODY_BYTES) {
@@ -193,7 +168,7 @@ async function readJsonBody(req: ApiRequest): Promise<unknown> {
           'Request payload is too large. Please keep your text under 5,000 characters.',
         );
       }
-      const parsed = parseJsonSafely<unknown>(req.body);
+      const parsed = parseJsonSafely(req.body);
       if (parsed === null && req.body.trim() !== 'null') {
         throw new HttpRequestError(400, 'Invalid JSON request body.');
       }
@@ -207,7 +182,7 @@ async function readJsonBody(req: ApiRequest): Promise<unknown> {
         );
       }
       const str = req.body.toString('utf8');
-      const parsed = parseJsonSafely<unknown>(str);
+      const parsed = parseJsonSafely(str);
       if (parsed === null && str.trim() !== 'null') {
         throw new HttpRequestError(400, 'Invalid JSON request body.');
       }
@@ -216,18 +191,18 @@ async function readJsonBody(req: ApiRequest): Promise<unknown> {
     return req.body;
   }
 
-  return await new Promise<unknown>((resolve, reject) => {
-    const chunks: Buffer[] = [];
+  return await new Promise((resolve, reject) => {
+    const chunks = [];
     let totalBytes = 0;
     let settled = false;
 
-    const fail = (err: Error) => {
+    const fail = (err) => {
       if (settled) return;
       settled = true;
       reject(err);
     };
 
-    req.on('data', (chunk: Buffer | string) => {
+    req.on('data', (chunk) => {
       if (settled) return;
       const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk;
       totalBytes += buf.byteLength;
@@ -265,11 +240,7 @@ async function readJsonBody(req: ApiRequest): Promise<unknown> {
   });
 }
 
-async function extractClaims(
-  ai: GoogleGenAI,
-  text: string,
-  signal: AbortSignal,
-): Promise<ExtractedClaim[]> {
+async function extractClaims(ai, text, signal) {
   const safeText = sanitizeDelimiterContent(text, 'pasted_answer');
 
   const systemInstruction = [
@@ -328,26 +299,24 @@ async function extractClaims(
   );
 
   const outputText = interaction.output_text?.trim() ?? '';
-  const parsed = parseJsonSafely<{ claims?: unknown }>(outputText);
+  const parsed = parseJsonSafely(outputText);
   if (!parsed || !Array.isArray(parsed.claims)) {
     throw new Error('Claim extraction returned an unexpected format. Please try again.');
   }
 
-  const seenQuotes = new Set<string>();
-  const extracted: ExtractedClaim[] = [];
+  const seenQuotes = new Set();
+  const extracted = [];
 
   for (const entry of parsed.claims) {
     if (extracted.length >= MAX_CLAIMS) break;
     if (!entry || typeof entry !== 'object') continue;
-    const item = entry as RawExtractedClaim;
-    const rawQuote = typeof item.exact_quote === 'string' ? item.exact_quote.trim() : '';
-    const claimText = typeof item.claim === 'string' ? item.claim.trim() : '';
-    const searchQuery = typeof item.search_query === 'string' ? item.search_query.trim() : '';
+    const rawQuote = typeof entry.exact_quote === 'string' ? entry.exact_quote.trim() : '';
+    const claimText = typeof entry.claim === 'string' ? entry.claim.trim() : '';
+    const searchQuery = typeof entry.search_query === 'string' ? entry.search_query.trim() : '';
 
     if (!rawQuote || !claimText || !searchQuery) continue;
     if (rawQuote.length > 600) continue;
 
-    // Resolve the quote against the original text (exact match, case-insensitive, or flexible whitespace)
     let matchedQuote = '';
     const exactIdx = text.indexOf(rawQuote);
     if (exactIdx !== -1) {
@@ -382,15 +351,11 @@ async function extractClaims(
   return extracted;
 }
 
-async function searchTavily(
-  query: string,
-  tavilyKey: string,
-  parentSignal: AbortSignal,
-): Promise<TavilyResult[]> {
+async function searchTavily(query, tavilyKey, parentSignal) {
   const timeoutSignal = AbortSignal.timeout(15000);
   const combinedSignal = AbortSignal.any([parentSignal, timeoutSignal]);
 
-  let response: globalThis.Response;
+  let response;
   try {
     response = await fetch(TAVILY_ENDPOINT, {
       method: 'POST',
@@ -425,26 +390,25 @@ async function searchTavily(
     throw new Error(`Tavily search failed (HTTP ${response.status}). Please try again.`);
   }
 
-  const data = (await response.json()) as { results?: unknown };
+  const data = await response.json();
   if (!data || !Array.isArray(data.results)) {
     return [];
   }
 
-  const seenUrls = new Set<string>();
-  const results: TavilyResult[] = [];
+  const seenUrls = new Set();
+  const results = [];
 
   for (const item of data.results) {
     if (results.length >= TAVILY_MAX_RESULTS) break;
     if (!item || typeof item !== 'object') continue;
-    const raw = item as { title?: unknown; url?: unknown; content?: unknown };
-    const url = typeof raw.url === 'string' ? raw.url.trim() : '';
+    const url = typeof item.url === 'string' ? item.url.trim() : '';
     if (!url || !isSafeHttpUrl(url)) continue;
     const normalizedUrl = normalizeUrlForComparison(url);
     if (seenUrls.has(normalizedUrl)) continue;
     seenUrls.add(normalizedUrl);
 
-    const title = typeof raw.title === 'string' && raw.title.trim() ? raw.title.trim() : new URL(url).hostname;
-    const content = typeof raw.content === 'string' ? truncateText(raw.content, 900) : '';
+    const title = typeof item.title === 'string' && item.title.trim() ? item.title.trim() : new URL(url).hostname;
+    const content = typeof item.content === 'string' ? truncateText(item.content, 900) : '';
 
     results.push({
       title: truncateText(title, 180),
@@ -456,12 +420,7 @@ async function searchTavily(
   return results;
 }
 
-async function judgeClaim(
-  ai: GoogleGenAI,
-  claim: ExtractedClaim,
-  tavilyResults: TavilyResult[],
-  signal: AbortSignal,
-): Promise<VerifiedClaim> {
+async function judgeClaim(ai, claim, tavilyResults, signal) {
   if (tavilyResults.length === 0) {
     return {
       ...claim,
@@ -498,14 +457,14 @@ async function judgeClaim(
   ].join('\n');
 
   const prompt = [
-    `<claim>`,
+    '<claim>',
     `Statement: ${safeClaim}`,
     `Exact quote from answer: ${safeQuote}`,
-    `</claim>`,
+    '</claim>',
     '',
-    `<search_results>`,
+    '<search_results>',
     serializedResults,
-    `</search_results>`,
+    '</search_results>',
   ].join('\n');
 
   const interaction = await withRetry(
@@ -547,7 +506,7 @@ async function judgeClaim(
   );
 
   const outputText = interaction.output_text?.trim() ?? '';
-  const parsed = parseJsonSafely<RawJudgment>(outputText);
+  const parsed = parseJsonSafely(outputText);
   if (!parsed) {
     return {
       ...claim,
@@ -558,7 +517,7 @@ async function judgeClaim(
     };
   }
 
-  let verdict: Verdict =
+  let verdict =
     parsed.verdict === 'supported' || parsed.verdict === 'contradicted' || parsed.verdict === 'unclear'
       ? parsed.verdict
       : 'unclear';
@@ -570,7 +529,7 @@ async function judgeClaim(
 
   let correction = typeof parsed.correction === 'string' ? truncateText(parsed.correction, 450) : '';
 
-  const citedUrlSet = new Set<string>();
+  const citedUrlSet = new Set();
   if (Array.isArray(parsed.supporting_urls)) {
     for (const candidate of parsed.supporting_urls) {
       if (typeof candidate !== 'string') continue;
@@ -592,7 +551,7 @@ async function judgeClaim(
     correction = '';
   }
 
-  const sources: SourceItem[] = tavilyResults.map((r) => ({
+  const sources = tavilyResults.map((r) => ({
     ...r,
     cited: citedUrlSet.has(r.url),
   }));
@@ -606,10 +565,7 @@ async function judgeClaim(
   };
 }
 
-export default async function handleCheckRequest(
-  req: ApiRequest,
-  res: ServerResponse,
-): Promise<void> {
+export default async function handler(req, res) {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
 
@@ -627,7 +583,7 @@ export default async function handleCheckRequest(
     return;
   }
 
-  let body: unknown;
+  let body;
   try {
     body = await readJsonBody(req);
   } catch (err) {
@@ -639,8 +595,7 @@ export default async function handleCheckRequest(
     return;
   }
 
-  const rawText =
-    body && typeof body === 'object' ? (body as { text?: unknown }).text : undefined;
+  const rawText = body && typeof body === 'object' ? body.text : undefined;
 
   if (typeof rawText !== 'string') {
     sendJson(res, 400, { error: 'Please provide the chatbot answer as text.' });
@@ -725,7 +680,7 @@ export default async function handleCheckRequest(
       claims: extractedClaims,
     });
 
-    const verifiedClaims: VerifiedClaim[] = [];
+    const verifiedClaims = [];
     const total = extractedClaims.length;
 
     for (let i = 0; i < total; i++) {
