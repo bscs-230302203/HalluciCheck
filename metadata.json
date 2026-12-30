@@ -1,0 +1,6 @@
+{
+  "name": "HalluciCheck",
+  "description": "Fact-check chatbot answers by extracting claims, searching live web sources with Tavily, and verifying each claim with Gemini.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
